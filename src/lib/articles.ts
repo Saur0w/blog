@@ -79,7 +79,7 @@ export const ARTICLES: Article[] = [
     isPublished: true,
     image: "/images/mesh-transition/thumbnail.jpg",
     imageAlt:
-      "Helical 3D mesh page transition twisting mid-flight between the gallery card and case study video",
+      "Orbita Lamp case study view featured in the Qoreeb portfolio mesh transition breakdown",
     tags: ["Three.js", "GLSL", "GSAP", "Next.js 16", "Shaders"],
     icon: "◐",
   },
