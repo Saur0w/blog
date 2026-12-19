@@ -463,6 +463,279 @@ export default function MeshComponent() {
     );
 };`;
 
+const QOREEB_FOLDER_STRUCTURE = `qoreeb/
+├── public/
+│   ├── images/projects/           # Gallery cover images (1.png, 2.png, ...)
+│   └── videos/                    # Case study hero loops (Orbita, QR)
+└── src/
+    ├── app/
+    │   ├── layout.tsx             # Mounts persistent <PageTransitionProvider>
+    │   ├── page.tsx               # Works gallery route (/)
+    │   └── case-study/            # Dynamic case study routes
+    └── components/
+        ├── Header/
+        │   └── index.tsx          # Triggers reverse transition back to /
+        ├── Landing/
+        │   └── index.tsx          # Gallery click interception & video preload
+        ├── CaseStudy/
+        │   └── CaseStudyView.tsx  # Registers transition target & syncs video
+        └── PageTransition/
+            ├── index.tsx          # WebGL stage, ticker, capture & context
+            ├── shader.ts          # Helical vertex & double-sided fragment GLSL
+            └── style.module.scss  # Fixed fullscreen canvas overlay`;
+
+const QOREEB_OVERLAY_SCSS = `.overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 200;
+  pointer-events: none;
+  opacity: 0;
+  visibility: hidden;
+  contain: strict;
+  isolation: isolate;
+}
+
+.active {
+  opacity: 1;
+  visibility: visible;
+  pointer-events: auto;
+  touch-action: none;
+  will-change: opacity;
+}
+
+.canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+}`;
+
+const QOREEB_VERTEX_SHADER = `uniform float uProgress;
+uniform float uExitProgress;
+uniform float uDirection;
+uniform float uReverse;
+uniform vec4 uStartRect;
+uniform vec4 uEndRect;
+
+varying vec2 vUv;
+varying float vAspect;
+varying float vFacing;
+
+const float PI = 3.14159265359;
+const float TWIST_LAG = 0.20;
+
+// C2-continuous quintic ease with polynomial time warp (no pow() edge cases).
+float smoothEase(float x, float bias) {
+  float c = clamp(x, 0.0, 1.0);
+  float inv = 1.0 - c;
+  float u = mix(c, 1.0 - inv * inv, bias);
+  return u * u * u * (u * (u * 6.0 - 15.0) + 10.0);
+}
+
+void main() {
+  float t = clamp(uProgress, 0.0, 1.0);
+  bool isReverse = uReverse > 0.5;
+
+  // Travel begins seamlessly when targetReady locks uExitProgress.
+  float travel = smoothEase((t - uExitProgress) / max(1.0 - uExitProgress, 0.001), 0.50);
+  vec4 rect = mix(uStartRect, uEndRect, travel);
+
+  // Forward: spin with uDirection, top edge leads (0.5 - y).
+  // Reverse: unwind with -uDirection, bottom edge leads (0.5 + y) so every edge retraces the exact forward helix.
+  float spinDir = isReverse ? -uDirection : uDirection;
+  float rowNorm = isReverse ? (0.5 + position.y) : (0.5 - position.y);
+  float rowT = (t - rowNorm * TWIST_LAG) / (1.0 - TWIST_LAG);
+  float turnBias = isReverse ? 0.25 : 0.45;
+  float angle = PI * smoothEase(rowT, turnBias);
+  float sinA = sin(angle);
+  vFacing = cos(angle);
+
+  // Rigid Y-flip per row (no Z-tilt rotation).
+  vec2 p = position.xy * rect.zw;
+  vec3 pos3 = vec3(p.x * vFacing, p.y, -spinDir * p.x * sinA);
+
+  // Symmetric spatial arc: sin^2(PI * travel) retraces the exact same Y/Z curve in both directions.
+  float flightArc = sin(PI * travel);
+  float flightArch = flightArc * flightArc;
+  pos3.z += min(rect.z, rect.w) * 0.12 * flightArch;
+  pos3.y += rect.w * 0.03 * flightArch;
+
+  // Keep perspective centered on the card so edge cards rotate cleanly in place.
+  vec4 center = modelViewMatrix * vec4(rect.xy, 0.0, 1.0);
+  center.xy *= 1.0 + pos3.z / center.z;
+  gl_Position = projectionMatrix * (center + vec4(pos3, 0.0));
+
+  vAspect = rect.z / max(rect.w, 1.0);
+  vUv = uv;
+}`;
+
+const QOREEB_FRAGMENT_SHADER = `uniform sampler2D uTexture;
+uniform vec2 uImageSize;
+uniform sampler2D uBackTexture;
+uniform vec2 uBackSize;
+uniform float uBackIsVideo;
+uniform float uOpacity;
+
+varying vec2 vUv;
+varying float vAspect;
+varying float vFacing;
+
+// Linearize VideoTexture sRGB bytes so colorspace_fragment won't double-encode gamma.
+vec3 srgbToLinear(vec3 c) {
+  vec3 lo = c * 0.0773993808;
+  vec3 hi = pow(max(c * 0.9478672986 + vec3(0.0521327014), vec3(1e-5)), vec3(2.4));
+  return mix(hi, lo, vec3(lessThanEqual(c, vec3(0.04045))));
+}
+
+void main() {
+  bool isBack = !gl_FrontFacing;
+  vec2 texSize = isBack ? uBackSize : uImageSize;
+  float ratio = vAspect * texSize.y / max(texSize.x, 1.0);
+  vec2 scale = min(vec2(1.0), vec2(ratio, 1.0 / ratio));
+
+  vec2 uv = vec2(isBack ? 1.0 - vUv.x : vUv.x, vUv.y);
+  vec2 sampleUv = (uv - 0.5) * scale + 0.5;
+  vec4 color = isBack
+    ? texture2D(uBackTexture, sampleUv)
+    : texture2D(uTexture, sampleUv);
+
+  if (isBack && uBackIsVideo > 0.5) {
+    color.rgb = srgbToLinear(color.rgb);
+  }
+
+  float shade = mix(0.86, 1.0, vFacing * vFacing);
+  gl_FragColor = vec4(color.rgb * shade, color.a * uOpacity);
+  #include <colorspace_fragment>
+}`;
+
+const QOREEB_STAGE_CODE = `function centeredRect(rect: DOMRect) {
+  return new THREE.Vector4(
+    rect.left + rect.width / 2 - window.innerWidth / 2,
+    window.innerHeight / 2 - rect.top - rect.height / 2,
+    rect.width,
+    rect.height
+  );
+}
+
+// 16x96 prevents diagonal non-planar quad faceting at peak helical twist.
+const geometry = new THREE.PlaneGeometry(1, 1, 16, 96);
+
+const material = new THREE.ShaderMaterial({
+  vertexShader,
+  fragmentShader,
+  uniforms,
+  side: THREE.DoubleSide,
+  transparent: true,
+});
+material.forceSinglePass = true;
+
+const mesh = new THREE.Mesh(geometry, material);
+mesh.frustumCulled = false;
+scene.add(mesh);
+
+const resize = () => {
+  const width = window.innerWidth;
+  const height = window.innerHeight;
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+  renderer.setSize(width, height, false);
+  camera.aspect = width / height;
+  camera.position.z = height / (2 * Math.tan(THREE.MathUtils.degToRad(camera.fov / 2)));
+  camera.near = Math.max(1, camera.position.z * 0.05);
+  camera.far = camera.position.z * 4;
+  camera.updateProjectionMatrix();
+};`;
+
+const QOREEB_TICKER_CODE = `const EXIT_DURATION = 0.3;
+const FLIGHT_DURATION = 1.28;
+const HOLD_SOFT_START = 0.25;
+const HOLD_CEILING = 0.34;
+
+const tick: gsap.TickerCallback = (_time, deltaMs) => {
+  if (jobRef.current !== job) {
+    gsap.ticker.remove(tick);
+    return;
+  }
+
+  let dt = Math.min(Math.max(deltaMs, 0) / 1000, 0.05);
+
+  if (!job.navigated && job.elapsed + dt >= EXIT_DURATION) {
+    job.navigated = true;
+    navigate();
+  }
+
+  if (!job.targetReady) {
+    const currentProgress = job.elapsed / FLIGHT_DURATION;
+    if (currentProgress >= job.holdStart) {
+      const headroom = Math.max(0, job.holdCeiling - currentProgress);
+      const damping = headroom / (job.holdCeiling - job.holdStart);
+      dt *= damping * damping;
+    }
+  }
+
+  job.elapsed += dt;
+  const clamped = Math.min(job.elapsed / FLIGHT_DURATION, 1);
+
+  if (!job.targetReady) {
+    uniforms.uExitProgress.value = clamped;
+  }
+
+  uniforms.uProgress.value = clamped;
+  stage.render();
+
+  if (!job.revealed && job.targetReady && clamped >= 0.62) {
+    job.revealed = true;
+    job.callbacks?.onTextReveal?.();
+  }
+
+  if (clamped >= 1) {
+    gsap.ticker.remove(tick);
+    job.tick = undefined;
+    finishArrival(job);
+  }
+};`;
+
+const QOREEB_CAPTURE_CODE = `const MAX_FRONT_TEX_EDGE = 1600;
+const MIN_FRONT_TEX_EDGE = 512;
+
+function captureToTexture(
+  canvas: HTMLCanvasElement,
+  source: HTMLImageElement | HTMLVideoElement,
+  sourceWidth: number,
+  sourceHeight: number,
+  maxEdge: number
+) {
+  const scale = Math.min(1, maxEdge / Math.max(sourceWidth, sourceHeight));
+  canvas.width = Math.max(1, Math.round(sourceWidth * scale));
+  canvas.height = Math.max(1, Math.round(sourceHeight * scale));
+  const context = canvas.getContext("2d", { alpha: true });
+  if (!context) throw new Error("Cannot capture transition texture");
+  context.drawImage(source, 0, 0, canvas.width, canvas.height);
+
+  const texture = new THREE.CanvasTexture(canvas);
+  texture.colorSpace = THREE.SRGBColorSpace;
+  texture.generateMipmaps = false;
+  texture.minFilter = THREE.LinearFilter;
+  texture.magFilter = THREE.LinearFilter;
+  return { texture, width: canvas.width, height: canvas.height };
+}`;
+
+const QOREEB_HANDOFF_CODE = `const syncAndPlay = () => {
+  if (Math.abs(video.currentTime - targetTime) > 0.04) {
+    video.currentTime = targetTime;
+  }
+  const completeSync = () => {
+    void video.play().catch(() => {});
+    requestAnimationFrame(() => onReady?.());
+  };
+  if (video.seeking) {
+    video.addEventListener("seeked", completeSync, {
+      once: true,
+      signal: videoSyncAbort.signal,
+    });
+  } else {
+    completeSync();
+  }
+};`;
+
 export async function generateMetadata({ params }: PageProps): Promise<Metadata> {
   const { slug } = await params;
   const article = getArticleBySlug(slug);
@@ -1697,6 +1970,624 @@ const hoverOffset = falloff.mul(0.2).mul(uHover).mul(faceDir);`}</code>
                   </p>
                 </div>
               </div>
+            </section>
+          </div>
+
+          <section className={styles.authorCard}>
+            <Image
+                src="/images/a.png"
+                alt="Saurabh Thapliyal"
+                width={72}
+                height={72}
+                className={styles.authorBioAvatar}
+            />
+            <div className={styles.authorBioContent}>
+              <span className={styles.authorBioName}>Saurabh Thapliyal</span>
+              <p className={styles.authorBioText}>
+                Creative developer based in Uttarakhand, India. Building interactive,
+                motion-driven web experiences with a focus on WebGPU, Three.js, shaders,
+                and smooth scroll architectures.
+              </p>
+              <div className={styles.authorLinks}>
+                <a
+                    href="https://saurow.vercel.app"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className={styles.authorLink}
+                >
+                  Portfolio ↗
+                </a>
+                <a
+                    href="https://github.com/Saur0w"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className={styles.authorLink}
+                >
+                  GitHub ↗
+                </a>
+                <a
+                    href="https://x.com/sauroww"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className={styles.authorLink}
+                >
+                  X (Twitter) ↗
+                </a>
+              </div>
+            </div>
+          </section>
+
+          {/* Footer Navigation */}
+          <div className={styles.footerNav}>
+            <Link href="/article" className={styles.backLink}>
+              <span>←</span> Back to All Articles
+            </Link>
+            <Link href="/" className={styles.backLink}>
+              Home ↗
+            </Link>
+          </div>
+        </article>
+    );
+  }
+
+  if (slug === "qoreeb-transition") {
+    return (
+        <article className={styles.container}>
+          <Link href="/article" className={styles.backLink}>
+            <span>←</span> Back to Articles
+          </Link>
+
+          <header className={styles.articleHeader}>
+            <div className={styles.kickerRow}>
+              <span className={styles.kicker}>{article.kicker}</span>
+              <span className={styles.badge}>{article.status}</span>
+            </div>
+
+            <h1 className={styles.headline}>{article.title}</h1>
+
+            <p className={styles.subtitle}>{article.excerpt}</p>
+
+            {(article.demoUrl || article.githubUrl) && (
+              <div className={styles.actionRow}>
+                {article.demoUrl && (
+                  <a
+                    href={article.demoUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className={`${styles.actionBtn} ${styles.actionBtnPrimary}`}
+                  >
+                    Live Demo ↗
+                  </a>
+                )}
+                {article.githubUrl && (
+                  <a
+                    href={article.githubUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className={styles.actionBtn}
+                  >
+                    GitHub Repository ↗
+                  </a>
+                )}
+              </div>
+            )}
+
+            <div className={styles.metaRow}>
+              <div className={styles.authorGroup}>
+                <Image
+                    src="/images/a.png"
+                    alt="Saurabh Thapliyal"
+                    width={40}
+                    height={40}
+                    className={styles.authorAvatar}
+                />
+                <div className={styles.authorInfo}>
+                  <span className={styles.authorName}>Saurabh Thapliyal</span>
+                  <span className={styles.articleDate}>
+                  {article.date} · {article.readTime}
+                </span>
+                </div>
+              </div>
+
+              <div className={styles.pillGroup}>
+                {article.tags.map((tag) => (
+                    <span key={tag} className={styles.techPill}>
+                  {tag}
+                </span>
+                ))}
+              </div>
+            </div>
+          </header>
+
+          <figure className={styles.heroMedia}>
+            <div className={styles.heroImageWrapper}>
+              <video
+                  src="/videos/qoreeb/transition.mp4"
+                  poster={article.image}
+                  controls
+                  autoPlay
+                  loop
+                  muted
+                  playsInline
+                  preload="metadata"
+                  className={styles.heroVideo}
+                  aria-label="Screen recording of the Qoreeb WebGL helical mesh page transition"
+              >
+                Your browser does not support the video tag.
+              </video>
+            </div>
+            <figcaption className={styles.caption}>
+              Figure 1: Qoreeb&apos;s bidirectional page transition running in real time—a single subdivided Three.js plane flips between the Works gallery card and the case study&apos;s live hero video.
+            </figcaption>
+          </figure>
+
+          <nav className={styles.tocCard} aria-label="Table of contents">
+            <span className={styles.tocTitle}>Table of Contents</span>
+            <ul className={styles.tocList}>
+              <li>
+                <Link href="#context" className={styles.tocLink}>
+                  Context: A Flip That Feels Like One Object
+                </Link>
+              </li>
+              <li>
+                <Link href="#structure" className={styles.tocLink}>
+                  Project Structure &amp; Persistent Overlay
+                </Link>
+              </li>
+              <li>
+                <Link href="#pixel-camera" className={styles.tocLink}>
+                  Pixel-Locked Perspective Stage
+                </Link>
+              </li>
+              <li>
+                <Link href="#vertex-shader" className={styles.tocLink}>
+                  Vertex Shader: Row-Lagged Helical Flip
+                </Link>
+              </li>
+              <li>
+                <Link href="#fragment-shader" className={styles.tocLink}>
+                  Fragment Shader: Cover Crop &amp; Video Gamma Fix
+                </Link>
+              </li>
+              <li>
+                <Link href="#soft-hold" className={styles.tocLink}>
+                  Soft-Hold Route Timing
+                </Link>
+              </li>
+              <li>
+                <Link href="#handoff" className={styles.tocLink}>
+                  Texture Capture, Video Handoff &amp; Reverse Return
+                </Link>
+              </li>
+              <li>
+                <Link href="#tradeoffs" className={styles.tocLink}>
+                  Engineering Notes &amp; Trade-offs
+                </Link>
+              </li>
+            </ul>
+          </nav>
+
+          <div className={styles.prose}>
+            <p>
+              I am Saurabh Thapliyal, and in this breakdown I walk through the{" "}
+              <strong>WebGL page transition</strong> I built for{" "}
+              <strong>Qoreeb</strong>—a simple idea on paper: click a project card,
+              flip a single Three.js mesh across the screen in GLSL, and land directly
+              on the case study&apos;s hero media. Making that flip feel clean in both
+              directions without gamma bugs, edge skew, or route-loading hitches is
+              where all the interesting code lives.
+            </p>
+
+            <section id="context">
+              <h2>Context: A Flip That Feels Like One Object</h2>
+              <p>
+                A typical shared-element transition scales and slides a flat card from
+                point A to point B. It works, but on a portfolio built around editorial
+                photography and motion work, it feels a little too plain. I wanted the
+                card to physically turn over—static cover photo on the front, live case
+                study video on the back—so the transition bridges the gallery and the
+                detail page as a single continuous sheet.
+              </p>
+              <p>
+                Instead of building a heavy multi-pass scene or swapping DOM clones, the
+                whole effect runs on <strong>one plane mesh</strong> with custom raw GLSL
+                shaders inside a persistent <code>PageTransitionProvider</code> mounted
+                above the App Router pages.
+              </p>
+
+              <div className={styles.mediaPair}>
+                <figure className={styles.frameFigure}>
+                  <div className={styles.frameWrapper}>
+                    <Image
+                        src="/images/qoreeb/forward.jpg"
+                        alt="Forward helical mesh flip from the Orbita Lamp gallery card into the case study hero"
+                        fill
+                        sizes="(max-width: 768px) 100vw, 440px"
+                        className={styles.frameImg}
+                    />
+                  </div>
+                  <figcaption className={styles.caption}>
+                    Forward (<code>uReverse = 0</code>): top edge leads as the gallery card twists over toward the case study hero.
+                  </figcaption>
+                </figure>
+
+                <figure className={styles.frameFigure}>
+                  <div className={styles.frameWrapper}>
+                    <Image
+                        src="/images/qoreeb/reverse.jpg"
+                        alt="Reverse helical unwind leaving the live Orbita Lamp case study video back toward the gallery"
+                        fill
+                        sizes="(max-width: 768px) 100vw, 440px"
+                        className={styles.frameImg}
+                    />
+                  </div>
+                  <figcaption className={styles.caption}>
+                    Reverse (<code>uReverse = 1</code>): bottom edge leads while the live video frame bends back toward the gallery.
+                  </figcaption>
+                </figure>
+              </div>
+            </section>
+
+            <section id="structure">
+              <h2>Project Structure &amp; Persistent Overlay</h2>
+              <p>
+                The transition module sits in <code>src/components/PageTransition/</code>{" "}
+                and is mounted once inside <code>src/app/layout.tsx</code> so the WebGL
+                context survives route changes between <code>/</code> and{" "}
+                <code>/case-study/*</code>:
+              </p>
+
+              <div className={styles.codeContainer}>
+                <div className={styles.codeHeader}>
+                  <span className={styles.codeTitle}>qoreeb / directory tree</span>
+                  <span className={styles.codeLang}>TREE</span>
+                </div>
+                <pre className={styles.codePre}>
+                  <code>{QOREEB_FOLDER_STRUCTURE}</code>
+                </pre>
+              </div>
+
+              <p>
+                Its stylesheet is intentionally tiny—just a fixed fullscreen layer with
+                containment so toggling the canvas during navigation never disturbs page
+                layout or intercepts clicks when idle:
+              </p>
+
+              <div className={styles.codeContainer}>
+                <div className={styles.codeHeader}>
+                  <span className={styles.codeTitle}>src/components/PageTransition/style.module.scss</span>
+                  <span className={styles.codeLang}>SCSS</span>
+                </div>
+                <pre className={styles.codePre}>
+                  <code>{QOREEB_OVERLAY_SCSS}</code>
+                </pre>
+              </div>
+
+              <p>
+                On the React side, <code>PageTransitionProvider</code> exposes a small
+                context API: <code>preloadVideo</code>, <code>startTransition</code>,{" "}
+                <code>registerSource</code>, <code>startReverseTransition</code>,{" "}
+                <code>hasPendingReturn</code>, and <code>registerTarget</code>. The
+                gallery triggers forward flights, the case study registers both its
+                landing target and reverse source, and the header calls{" "}
+                <code>startReverseTransition(&quot;/&quot;)</code> when navigating back.
+              </p>
+            </section>
+
+            <section id="pixel-camera">
+              <h2>Pixel-Locked Perspective Stage</h2>
+              <p>
+                To line the WebGL plane up pixel-for-pixel with a DOM card before and
+                after the flip, the camera distance is derived directly from the viewport
+                height and vertical field of view (<code>45°</code>). At{" "}
+                <code>z = 0</code>, one Three.js world unit equals exactly one CSS pixel:
+              </p>
+
+              <div className={styles.mathBox}>
+                <span className={styles.mathLabel}>Camera Distance for 1:1 Pixel Projection</span>
+                <div className={styles.mathFormula}>
+                  camera.z = viewportHeight / (2 · tan(fov / 2))
+                </div>
+              </div>
+
+              <div className={styles.codeContainer}>
+                <div className={styles.codeHeader}>
+                  <span className={styles.codeTitle}>src/components/PageTransition/index.tsx · Stage Setup</span>
+                  <span className={styles.codeLang}>TS</span>
+                </div>
+                <pre className={styles.codePre}>
+                  <code>{QOREEB_STAGE_CODE}</code>
+                </pre>
+              </div>
+
+              <p>
+                Two small details prevent visual glitches at peak twist:
+              </p>
+              <ul>
+                <li>
+                  <strong>16×96 plane subdivision:</strong> Because rows rotate at
+                  different phases around the Y-axis, quads become slightly non-planar
+                  mid-flip. Giving the mesh 96 vertical segments removes diagonal
+                  faceting along the silhouette.
+                </li>
+                <li>
+                  <strong><code>forceSinglePass = true</code> and <code>frustumCulled = false</code>:</strong>{" "}
+                  Keeping the transparent <code>DoubleSide</code> material in a single
+                  pass avoids sorting hiccups, and disabling frustum culling ensures the
+                  deformed card never disappears while positioned through uniforms rather
+                  than object transforms.
+                </li>
+              </ul>
+            </section>
+
+            <section id="vertex-shader">
+              <h2>Vertex Shader: Row-Lagged Helical Flip</h2>
+              <p>
+                Rather than rotating the entire plane rigidly by 180°, each horizontal
+                row receives its own delayed progress using a{" "}
+                <code>TWIST_LAG</code> of <code>0.20</code>. That small lag is what turns
+                a flat Y-flip into a sculptural hourglass twist:
+              </p>
+
+              <div className={styles.codeContainer}>
+                <div className={styles.codeHeader}>
+                  <span className={styles.codeTitle}>src/components/PageTransition/shader.ts · Vertex Shader</span>
+                  <span className={styles.codeLang}>GLSL</span>
+                </div>
+                <pre className={styles.codePre}>
+                  <code>{QOREEB_VERTEX_SHADER}</code>
+                </pre>
+              </div>
+
+              <p>
+                Four pieces of math do the heavy lifting here:
+              </p>
+              <ul>
+                <li>
+                  <strong>C²-continuous quintic easing:</strong> <code>smoothEase()</code>{" "}
+                  pairs a polynomial time warp (<code>mix(c, 1.0 - inv * inv, bias)</code>)
+                  with Perlin&apos;s quintic smootherstep{" "}
+                  <code>u³(u(6u - 15) + 10)</code>, avoiding <code>pow()</code> edge
+                  cases near zero while keeping velocity and acceleration smooth.
+                </li>
+                <li>
+                  <strong>Exact reverse unwinding:</strong> Forward flights spin along{" "}
+                  <code>uDirection</code> (<code>-1</code> for cards right of center,{" "}
+                  <code>1</code> for cards left of center) with the top edge leading
+                  (<code>0.5 - position.y</code>, <code>turnBias = 0.45</code>). Reverse
+                  flights invert <code>spinDir</code>, lead from the bottom edge
+                  (<code>0.5 + position.y</code>, <code>turnBias = 0.25</code>), and
+                  retrace the exact same helical path back to the card.
+                </li>
+                <li>
+                  <strong>Symmetric spatial arc:</strong>{" "}
+                  <code>sin²(π · travel)</code> lifts the card slightly toward the camera
+                  (<code>0.12 · min(w, h)</code> on Z) and upward (<code>0.03 · h</code>{" "}
+                  on Y), returning cleanly to zero at both endpoints in either direction.
+                </li>
+                <li>
+                  <strong>Card-centered perspective:</strong> Multiplying{" "}
+                  <code>center.xy</code> by <code>1.0 + pos3.z / center.z</code> cancels
+                  off-axis vanishing-point skew so a card near the left or right edge of
+                  the viewport rotates cleanly around its own center instead of leaning
+                  toward the middle of the screen.
+                </li>
+              </ul>
+            </section>
+
+            <section id="fragment-shader">
+              <h2>Fragment Shader: Cover Crop &amp; Video Gamma Fix</h2>
+              <p>
+                Once the plane turns past 90°, <code>gl_FrontFacing</code> flips to{" "}
+                <code>false</code> and the fragment shader switches from the captured
+                front texture to the case study&apos;s back texture (either the still
+                cover or a live <code>THREE.VideoTexture</code>):
+              </p>
+
+              <div className={styles.codeContainer}>
+                <div className={styles.codeHeader}>
+                  <span className={styles.codeTitle}>src/components/PageTransition/shader.ts · Fragment Shader</span>
+                  <span className={styles.codeLang}>GLSL</span>
+                </div>
+                <pre className={styles.codePre}>
+                  <code>{QOREEB_FRAGMENT_SHADER}</code>
+                </pre>
+              </div>
+
+              <ul>
+                <li>
+                  <strong>Un-mirroring the backface:</strong> Flipping{" "}
+                  <code>vUv.x</code> to <code>1.0 - vUv.x</code> when{" "}
+                  <code>!gl_FrontFacing</code> keeps typography and logos readable as
+                  soon as the back swings around.
+                </li>
+                <li>
+                  <strong>Aspect-ratio cover crop:</strong> Gallery cards and case study
+                  heroes rarely share the same aspect ratio. Comparing{" "}
+                  <code>vAspect</code> against <code>texSize</code> scales the UVs from
+                  the center just like CSS <code>object-fit: cover</code>.
+                </li>
+                <li>
+                  <strong>Subtle grazing-angle shading:</strong>{" "}
+                  <code>mix(0.86, 1.0, vFacing * vFacing)</code> dips luminance slightly
+                  when the row turns edge-on, adding just enough physical weight without
+                  setting up scene lights.
+                </li>
+              </ul>
+
+              <div className={styles.callout}>
+                <span className={styles.calloutTitle}>Fixing Double-Gamma on VideoTexture</span>
+                <p className={styles.calloutBody}>
+                  The shader ends with <code>#include &lt;colorspace_fragment&gt;</code>,
+                  which encodes linear RGB into sRGB for display. While the captured{" "}
+                  <code>CanvasTexture</code> is handled as sRGB, a live{" "}
+                  <code>VideoTexture</code> back face ended up looking washed out from
+                  double gamma encoding. Manually running <code>srgbToLinear()</code>{" "}
+                  only when <code>isBack &amp;&amp; uBackIsVideo &gt; 0.5</code> keeps
+                  the video&apos;s blacks and highlights identical to the DOM{" "}
+                  <code>&lt;video&gt;</code> element underneath.
+                </p>
+              </div>
+            </section>
+
+            <section id="soft-hold">
+              <h2>Soft-Hold Route Timing</h2>
+              <p>
+                Real App Router navigations don&apos;t finish in a fixed number of
+                milliseconds. If the animation charges ahead to <code>100%</code> before
+                the destination page mounts and reports its target{" "}
+                <code>DOMRect</code>, the card flies to nowhere and snaps. Instead, the
+                GSAP ticker waits gently in mid-twist:
+              </p>
+
+              <div className={styles.codeContainer}>
+                <div className={styles.codeHeader}>
+                  <span className={styles.codeTitle}>src/components/PageTransition/index.tsx · Ticker Loop</span>
+                  <span className={styles.codeLang}>TS</span>
+                </div>
+                <pre className={styles.codePre}>
+                  <code>{QOREEB_TICKER_CODE}</code>
+                </pre>
+              </div>
+
+              <p>
+                Here is how the timeline coordinates route navigation with motion:
+              </p>
+              <ol>
+                <li>
+                  <strong>Exit beat (<code>0 → 0.30s</code>):</strong> The clicked
+                  gallery&apos;s text lines slide out via GSAP <code>SplitText</code>{" "}
+                  while the mesh begins twisting in place. At <code>EXIT_DURATION</code>{" "}
+                  (<code>0.3s</code>), <code>router.push(href)</code> fires.
+                </li>
+                <li>
+                  <strong>Soft-hold zone (<code>0.25 → 0.34</code> progress):</strong> If{" "}
+                  <code>targetReady</code> is still <code>false</code>, frame delta{" "}
+                  <code>dt</code> is damped quadratically (<code>damping * damping</code>),
+                  decelerating smoothly instead of freezing on a hard wall.
+                </li>
+                <li>
+                  <strong>Seamless resume:</strong> As soon as the destination page
+                  mounts and calls <code>registerTarget()</code>, the next{" "}
+                  <code>requestAnimationFrame</code> measures <code>uEndRect</code>,
+                  locks <code>uExitProgress</code> to the current clamped progress, and
+                  flips <code>targetReady = true</code>. Because the vertex shader computes{" "}
+                  <code>travel</code> starting from <code>uExitProgress</code>, lateral
+                  motion picks up from <code>0</code> with zero jump.
+                </li>
+                <li>
+                  <strong>Early text reveal:</strong> At <code>62%</code> flight
+                  progress, <code>onTextReveal()</code> triggers the incoming case
+                  study&apos;s pre-split lines so copy arrives alongside the settling card.
+                </li>
+              </ol>
+            </section>
+
+            <section id="handoff">
+              <h2>Texture Capture, Video Handoff &amp; Reverse Return</h2>
+              <p>
+                Instead of handing a raw high-resolution DOM image straight to WebGL,{" "}
+                <code>captureToTexture()</code> rasterizes the current image or video
+                frame into a reusable offscreen 2D canvas clamped between{" "}
+                <code>512px</code> and <code>1600px</code> on its longest edge (scaled by{" "}
+                <code>Math.min(devicePixelRatio, 2)</code>), with mipmaps disabled for
+                fast upload:
+              </p>
+
+              <div className={styles.codeContainer}>
+                <div className={styles.codeHeader}>
+                  <span className={styles.codeTitle}>src/components/PageTransition/index.tsx · Frame Capture</span>
+                  <span className={styles.codeLang}>TS</span>
+                </div>
+                <pre className={styles.codePre}>
+                  <code>{QOREEB_CAPTURE_CODE}</code>
+                </pre>
+              </div>
+
+              <p>
+                When the forward flight hits <code>1.0</code>,{" "}
+                <code>finishArrival()</code> pauses the offscreen transition video and
+                passes its exact <code>videoCurrentTime</code> into{" "}
+                <code>CaseStudyView</code>. The destination page syncs its real DOM{" "}
+                <code>&lt;video&gt;</code> element before telling the overlay to fade
+                out over <code>0.08s</code> (with a <code>160ms</code> fallback timeout):
+              </p>
+
+              <div className={styles.codeContainer}>
+                <div className={styles.codeHeader}>
+                  <span className={styles.codeTitle}>src/components/CaseStudy/CaseStudyView.tsx · Video Sync</span>
+                  <span className={styles.codeLang}>TS</span>
+                </div>
+                <pre className={styles.codePre}>
+                  <code>{QOREEB_HANDOFF_CODE}</code>
+                </pre>
+              </div>
+
+              <p>
+                Going back works in mirror image. <code>registerSource()</code> points at
+                the case study&apos;s live <code>&lt;video&gt;</code> (front face) and
+                cover image (back face, upgraded asynchronously on load if it hasn&apos;t
+                finished decoding yet). The saved forward spin direction is pulled from{" "}
+                <code>sessionStorage</code> under{" "}
+                <code>page-transition:dir:&lt;targetId&gt;</code> so even after a page
+                refresh or browser Back (<code>popstate</code>), the card still unwinds
+                the right way.
+              </p>
+            </section>
+
+            <section id="tradeoffs">
+              <h2>Engineering Notes &amp; Trade-offs</h2>
+              <p>
+                A few practical guards keep the system reliable outside the happy path:
+              </p>
+
+              <div className={styles.grid2}>
+                <div className={styles.featureCard}>
+                  <span className={styles.featureCardTitle}>Idle Shader Prewarm</span>
+                  <p className={styles.featureCardDesc}>
+                    <code>warmStage()</code> compiles the shader program during{" "}
+                    <code>requestIdleCallback</code> using a 1×1 dummy{" "}
+                    <code>DataTexture</code> so the very first card click never stalls on
+                    GLSL compilation.
+                  </p>
+                </div>
+
+                <div className={styles.featureCard}>
+                  <span className={styles.featureCardTitle}>Bounded Video LRU Cache</span>
+                  <p className={styles.featureCardDesc}>
+                    Hovering or mounting gallery cards preloads case study videos through
+                    an LRU cache capped at <code>4</code> elements, warming each first
+                    frame and calling <code>removeAttribute(&quot;src&quot;)</code> on eviction.
+                  </p>
+                </div>
+
+                <div className={styles.featureCard}>
+                  <span className={styles.featureCardTitle}>Reduced Motion &amp; Fallbacks</span>
+                  <p className={styles.featureCardDesc}>
+                    Users with <code>prefers-reduced-motion: reduce</code> skip the WebGL
+                    stage and navigate straight to the route. WebGL context loss, missing
+                    rects, or timeouts (<code>4s</code>) cleanly clear the job and unmount
+                    the overlay.
+                  </p>
+                </div>
+
+                <div className={styles.featureCard}>
+                  <span className={styles.featureCardTitle}>Why Raw GLSL Here</span>
+                  <p className={styles.featureCardDesc}>
+                    Unlike my WebGPU/TSL card-folding experiment, Qoreeb only needs one
+                    persistent plane and two compact shaders (~100 lines total), so vanilla
+                    Three.js <code>ShaderMaterial</code> keeps bundle size small and
+                    browser compatibility broad.
+                  </p>
+                </div>
+              </div>
+
+              <p>
+                In the end, the transition stays intentionally restrained: one mesh,
+                ~100 lines of GLSL, and careful coordination with Next.js routing and
+                HTML video playback so the flip feels connected from the first click to
+                the return trip.
+              </p>
             </section>
           </div>
 
