@@ -68,21 +68,20 @@ export const ARTICLES: Article[] = [
     githubUrl: "https://github.com/Saur0w",
   },
   {
-    slug: "qoreeb-transition",
-    title: "Qoreeb: Helical Mesh Page Transition",
+    slug: "mesh-transition",
+    title: "Mesh Transition",
     kicker: "WEBGL / GLSL",
     excerpt:
-      "Building a bidirectional page transition with a single Three.js plane, row-lagged GLSL vertex twist, live video backface handoff, and soft-hold route timing.",
+      "Building a bidirectional page transition with a single Three.js plane, row-lagged GLSL vertex twist, live video backface handoff, and an exact reverse unwind.",
     date: "Dec 2026",
-    readTime: "8 min read",
+    readTime: "9 min read",
     status: "Breakdown",
     isPublished: true,
-    image: "/images/qoreeb/thumbnail.jpg",
+    image: "/images/mesh-transition/thumbnail.jpg",
     imageAlt:
-      "Qoreeb helical 3D mesh page transition twisting mid-flight between the gallery card and case study video",
+      "Helical 3D mesh page transition twisting mid-flight between the gallery card and case study video",
     tags: ["Three.js", "GLSL", "GSAP", "Next.js 16", "Shaders"],
     icon: "◐",
-    githubUrl: "https://github.com/Saur0w/Qoreeb",
   },
 ];
 

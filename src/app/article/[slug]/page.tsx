@@ -463,28 +463,7 @@ export default function MeshComponent() {
     );
 };`;
 
-const QOREEB_FOLDER_STRUCTURE = `qoreeb/
-├── public/
-│   ├── images/projects/           # Gallery cover images (1.png, 2.png, ...)
-│   └── videos/                    # Case study hero loops (Orbita, QR)
-└── src/
-    ├── app/
-    │   ├── layout.tsx             # Mounts persistent <PageTransitionProvider>
-    │   ├── page.tsx               # Works gallery route (/)
-    │   └── case-study/            # Dynamic case study routes
-    └── components/
-        ├── Header/
-        │   └── index.tsx          # Triggers reverse transition back to /
-        ├── Landing/
-        │   └── index.tsx          # Gallery click interception & video preload
-        ├── CaseStudy/
-        │   └── CaseStudyView.tsx  # Registers transition target & syncs video
-        └── PageTransition/
-            ├── index.tsx          # WebGL stage, ticker, capture & context
-            ├── shader.ts          # Helical vertex & double-sided fragment GLSL
-            └── style.module.scss  # Fixed fullscreen canvas overlay`;
-
-const QOREEB_OVERLAY_SCSS = `.overlay {
+const MESH_OVERLAY_SCSS = `.overlay {
   position: fixed;
   inset: 0;
   z-index: 200;
@@ -509,7 +488,7 @@ const QOREEB_OVERLAY_SCSS = `.overlay {
   height: 100%;
 }`;
 
-const QOREEB_VERTEX_SHADER = `uniform float uProgress;
+const MESH_VERTEX_SHADER = `uniform float uProgress;
 uniform float uExitProgress;
 uniform float uDirection;
 uniform float uReverse;
@@ -568,7 +547,7 @@ void main() {
   vUv = uv;
 }`;
 
-const QOREEB_FRAGMENT_SHADER = `uniform sampler2D uTexture;
+const MESH_FRAGMENT_SHADER = `uniform sampler2D uTexture;
 uniform vec2 uImageSize;
 uniform sampler2D uBackTexture;
 uniform vec2 uBackSize;
@@ -607,7 +586,7 @@ void main() {
   #include <colorspace_fragment>
 }`;
 
-const QOREEB_STAGE_CODE = `function centeredRect(rect: DOMRect) {
+const MESH_STAGE_CODE = `function centeredRect(rect: DOMRect) {
   return new THREE.Vector4(
     rect.left + rect.width / 2 - window.innerWidth / 2,
     window.innerHeight / 2 - rect.top - rect.height / 2,
@@ -644,7 +623,7 @@ const resize = () => {
   camera.updateProjectionMatrix();
 };`;
 
-const QOREEB_TICKER_CODE = `const EXIT_DURATION = 0.3;
+const MESH_TICKER_CODE = `const EXIT_DURATION = 0.3;
 const FLIGHT_DURATION = 1.28;
 const HOLD_SOFT_START = 0.25;
 const HOLD_CEILING = 0.34;
@@ -693,7 +672,7 @@ const tick: gsap.TickerCallback = (_time, deltaMs) => {
   }
 };`;
 
-const QOREEB_CAPTURE_CODE = `const MAX_FRONT_TEX_EDGE = 1600;
+const MESH_CAPTURE_CODE = `const MAX_FRONT_TEX_EDGE = 1600;
 const MIN_FRONT_TEX_EDGE = 512;
 
 function captureToTexture(
@@ -718,7 +697,7 @@ function captureToTexture(
   return { texture, width: canvas.width, height: canvas.height };
 }`;
 
-const QOREEB_HANDOFF_CODE = `const syncAndPlay = () => {
+const MESH_HANDOFF_CODE = `const syncAndPlay = () => {
   if (Math.abs(video.currentTime - targetTime) > 0.04) {
     video.currentTime = targetTime;
   }
@@ -735,6 +714,154 @@ const QOREEB_HANDOFF_CODE = `const syncAndPlay = () => {
     completeSync();
   }
 };`;
+
+const MESH_REVERSE_DIR_CODE = `const DIR_STORAGE_PREFIX = "page-transition:dir:";
+
+const saveForwardDirection = useCallback((targetId: string, dir: number) => {
+  forwardDirectionRef.current.set(targetId, dir);
+  try {
+    window.sessionStorage.setItem(\`\${DIR_STORAGE_PREFIX}\${targetId}\`, String(dir));
+  } catch {
+    // Ignore storage restrictions.
+  }
+}, []);
+
+const getForwardDirection = useCallback((targetId: string) => {
+  const cached = forwardDirectionRef.current.get(targetId);
+  if (cached !== undefined) return cached;
+  try {
+    const raw = window.sessionStorage.getItem(\`\${DIR_STORAGE_PREFIX}\${targetId}\`);
+    if (raw === "1" || raw === "-1") {
+      const parsed = Number(raw);
+      forwardDirectionRef.current.set(targetId, parsed);
+      return parsed;
+    }
+  } catch {
+    // Ignore storage restrictions.
+  }
+  return 1;
+}, []);`;
+
+const MESH_REVERSE_TRIGGER_CODE = `// src/components/Header/index.tsx — intercepting "Works" / logo clicks
+const handleHomeClick = (e: React.MouseEvent<HTMLAnchorElement>) => {
+  if (
+    !pathname.startsWith("/case-study") ||
+    e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0
+  ) {
+    return;
+  }
+  if (startReverseTransition("/")) {
+    e.preventDefault();
+  }
+};
+
+// src/components/PageTransition/index.tsx — handling browser Back (skipExit = true)
+const handlePopState = () => {
+  if (jobRef.current) {
+    clearJob();
+    return;
+  }
+  if (window.location.pathname === "/" && activeSourceRef.current) {
+    startReverseTransition("/", true);
+  }
+};`;
+
+const MESH_REVERSE_START_CODE = `// Capture live video frame as front face and cover image as back face
+const front = hasVideoFrame
+  ? captureToTexture(
+      frontCanvas,
+      source.video!,
+      source.video!.videoWidth,
+      source.video!.videoHeight,
+      maxEdge
+    )
+  : captureToTexture(
+      frontCanvas,
+      source.image,
+      source.image.naturalWidth,
+      source.image.naturalHeight,
+      maxEdge
+    );
+job.texture = front.texture;
+
+let back = front;
+if (hasImageFrame && hasVideoFrame) {
+  const backCanvas = (backCaptureCanvasRef.current ??=
+    document.createElement("canvas"));
+  back = captureToTexture(
+    backCanvas,
+    source.image,
+    source.image.naturalWidth,
+    source.image.naturalHeight,
+    maxEdge
+  );
+  job.backTexture = back.texture;
+} else if (hasVideoFrame && !hasImageFrame) {
+  // Upgrade back face as soon as the cover image finishes decoding.
+  const onBackImageLoad = () => {
+    if (jobRef.current !== job || !source.image.naturalWidth) return;
+    const backCanvas = (backCaptureCanvasRef.current ??=
+      document.createElement("canvas"));
+    const loadedBack = captureToTexture(
+      backCanvas,
+      source.image,
+      source.image.naturalWidth,
+      source.image.naturalHeight,
+      maxEdge
+    );
+    job.backTexture?.dispose();
+    job.backTexture = loadedBack.texture;
+    uniforms.uBackTexture.value = loadedBack.texture;
+    uniforms.uBackSize.value.set(loadedBack.width, loadedBack.height);
+    stage.render();
+  };
+  source.image.addEventListener("load", onBackImageLoad, { once: true });
+}
+
+uniforms.uTexture.value = front.texture;
+uniforms.uImageSize.value.set(front.width, front.height);
+uniforms.uBackTexture.value = back.texture;
+uniforms.uBackSize.value.set(back.width, back.height);
+uniforms.uBackIsVideo.value = 0;
+uniforms.uDirection.value = getForwardDirection(source.targetId);
+uniforms.uReverse.value = 1;
+uniforms.uStartRect.value.copy(centeredRect(rect));
+uniforms.uEndRect.value.copy(uniforms.uStartRect.value);
+uniforms.uProgress.value = 0;
+uniforms.uExitProgress.value = job.holdStart;
+uniforms.uOpacity.value = 1;
+
+stage.render();
+source.el.dataset.flightSource = "";
+if (!skipExit) source.onExit?.();`;
+
+const MESH_REVERSE_LANDING_CODE = `// src/components/Landing/index.tsx — skip loader/intro & catch the returning card
+const pendingReturnId = hasPendingReturn();
+
+if (pendingReturnId) {
+  gallery.dataset.phase = "expanded";
+  cleanupLoopRef.current = createInfiniteGallery({ gallery });
+
+  const returnImg = gallery.querySelector<HTMLImageElement>(
+    \`.\${styles.card}[data-target-id="\${pendingReturnId}"]:not([aria-hidden="true"]) img\`
+  );
+
+  if (returnImg) {
+    returnImg.dataset.flightSource = "";
+    const registered = registerTarget(pendingReturnId, returnImg, {
+      onTextReveal: playReturnReveal,
+      onArrive: (_handoff, onReady) => {
+        playReturnReveal();
+        delete returnImg.dataset.flightSource;
+        requestAnimationFrame(() => onReady?.());
+      },
+    });
+    if (!registered) {
+      delete returnImg.dataset.flightSource;
+      playReturnReveal();
+    }
+  }
+}`;
 
 export async function generateMetadata({ params }: PageProps): Promise<Metadata> {
   const { slug } = await params;
@@ -2030,7 +2157,7 @@ const hoverOffset = falloff.mul(0.2).mul(uHover).mul(faceDir);`}</code>
     );
   }
 
-  if (slug === "qoreeb-transition") {
+  if (slug === "mesh-transition") {
     return (
         <article className={styles.container}>
           <Link href="/article" className={styles.backLink}>
@@ -2046,31 +2173,6 @@ const hoverOffset = falloff.mul(0.2).mul(uHover).mul(faceDir);`}</code>
             <h1 className={styles.headline}>{article.title}</h1>
 
             <p className={styles.subtitle}>{article.excerpt}</p>
-
-            {(article.demoUrl || article.githubUrl) && (
-              <div className={styles.actionRow}>
-                {article.demoUrl && (
-                  <a
-                    href={article.demoUrl}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className={`${styles.actionBtn} ${styles.actionBtnPrimary}`}
-                  >
-                    Live Demo ↗
-                  </a>
-                )}
-                {article.githubUrl && (
-                  <a
-                    href={article.githubUrl}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className={styles.actionBtn}
-                  >
-                    GitHub Repository ↗
-                  </a>
-                )}
-              </div>
-            )}
 
             <div className={styles.metaRow}>
               <div className={styles.authorGroup}>
@@ -2102,7 +2204,7 @@ const hoverOffset = falloff.mul(0.2).mul(uHover).mul(faceDir);`}</code>
           <figure className={styles.heroMedia}>
             <div className={styles.heroImageWrapper}>
               <video
-                  src="/videos/qoreeb/transition.mp4"
+                  src="/videos/mesh-transition/transition.mp4"
                   poster={article.image}
                   controls
                   autoPlay
@@ -2111,13 +2213,13 @@ const hoverOffset = falloff.mul(0.2).mul(uHover).mul(faceDir);`}</code>
                   playsInline
                   preload="metadata"
                   className={styles.heroVideo}
-                  aria-label="Screen recording of the Qoreeb WebGL helical mesh page transition"
+                  aria-label="Screen recording of the helical mesh page transition in both forward and reverse directions"
               >
                 Your browser does not support the video tag.
               </video>
             </div>
             <figcaption className={styles.caption}>
-              Figure 1: Qoreeb&apos;s bidirectional page transition running in real time—a single subdivided Three.js plane flips between the Works gallery card and the case study&apos;s live hero video.
+              Figure 1: Bidirectional mesh transition built for Qoreeb&apos;s portfolio—a single subdivided Three.js plane flips between the gallery card and the case study&apos;s live hero video, then unwinds back in reverse.
             </figcaption>
           </figure>
 
@@ -2130,8 +2232,8 @@ const hoverOffset = falloff.mul(0.2).mul(uHover).mul(faceDir);`}</code>
                 </Link>
               </li>
               <li>
-                <Link href="#structure" className={styles.tocLink}>
-                  Project Structure &amp; Persistent Overlay
+                <Link href="#overlay" className={styles.tocLink}>
+                  Persistent WebGL Overlay
                 </Link>
               </li>
               <li>
@@ -2156,7 +2258,12 @@ const hoverOffset = falloff.mul(0.2).mul(uHover).mul(faceDir);`}</code>
               </li>
               <li>
                 <Link href="#handoff" className={styles.tocLink}>
-                  Texture Capture, Video Handoff &amp; Reverse Return
+                  Texture Capture &amp; Forward Video Handoff
+                </Link>
+              </li>
+              <li>
+                <Link href="#reverse-transition" className={styles.tocLink}>
+                  Reverse Transition: Unwinding Back to the Gallery
                 </Link>
               </li>
               <li>
@@ -2170,12 +2277,13 @@ const hoverOffset = falloff.mul(0.2).mul(uHover).mul(faceDir);`}</code>
           <div className={styles.prose}>
             <p>
               I am Saurabh Thapliyal, and in this breakdown I walk through the{" "}
-              <strong>WebGL page transition</strong> I built for{" "}
-              <strong>Qoreeb</strong>—a simple idea on paper: click a project card,
-              flip a single Three.js mesh across the screen in GLSL, and land directly
-              on the case study&apos;s hero media. Making that flip feel clean in both
-              directions without gamma bugs, edge skew, or route-loading hitches is
-              where all the interesting code lives.
+              <strong>mesh page transition</strong> I built for a portfolio site for{" "}
+              <strong>Qoreeb</strong>. The idea is minimal: click a project card,
+              flip a single Three.js plane across the screen using GLSL shaders, land
+              on the case study&apos;s hero media, and unwind the exact same helix in
+              reverse when navigating back. Making both directions feel seamless
+              without gamma bugs, edge skew, or route-loading hitches is where the
+              interesting work lives.
             </p>
 
             <section id="context">
@@ -2199,7 +2307,7 @@ const hoverOffset = falloff.mul(0.2).mul(uHover).mul(faceDir);`}</code>
                 <figure className={styles.frameFigure}>
                   <div className={styles.frameWrapper}>
                     <Image
-                        src="/images/qoreeb/forward.jpg"
+                        src="/images/mesh-transition/forward.jpg"
                         alt="Forward helical mesh flip from the Orbita Lamp gallery card into the case study hero"
                         fill
                         sizes="(max-width: 768px) 100vw, 440px"
@@ -2214,7 +2322,7 @@ const hoverOffset = falloff.mul(0.2).mul(uHover).mul(faceDir);`}</code>
                 <figure className={styles.frameFigure}>
                   <div className={styles.frameWrapper}>
                     <Image
-                        src="/images/qoreeb/reverse.jpg"
+                        src="/images/mesh-transition/reverse.jpg"
                         alt="Reverse helical unwind leaving the live Orbita Lamp case study video back toward the gallery"
                         fill
                         sizes="(max-width: 768px) 100vw, 440px"
@@ -2228,29 +2336,15 @@ const hoverOffset = falloff.mul(0.2).mul(uHover).mul(faceDir);`}</code>
               </div>
             </section>
 
-            <section id="structure">
-              <h2>Project Structure &amp; Persistent Overlay</h2>
+            <section id="overlay">
+              <h2>Persistent WebGL Overlay</h2>
               <p>
-                The transition module sits in <code>src/components/PageTransition/</code>{" "}
-                and is mounted once inside <code>src/app/layout.tsx</code> so the WebGL
-                context survives route changes between <code>/</code> and{" "}
-                <code>/case-study/*</code>:
-              </p>
-
-              <div className={styles.codeContainer}>
-                <div className={styles.codeHeader}>
-                  <span className={styles.codeTitle}>qoreeb / directory tree</span>
-                  <span className={styles.codeLang}>TREE</span>
-                </div>
-                <pre className={styles.codePre}>
-                  <code>{QOREEB_FOLDER_STRUCTURE}</code>
-                </pre>
-              </div>
-
-              <p>
-                Its stylesheet is intentionally tiny—just a fixed fullscreen layer with
-                containment so toggling the canvas during navigation never disturbs page
-                layout or intercepts clicks when idle:
+                <code>PageTransitionProvider</code> lives in <code>app/layout.tsx</code>{" "}
+                so the WebGL context stays alive across route changes between{" "}
+                <code>/</code> and <code>/case-study/*</code>. Its stylesheet is
+                intentionally tiny—just a fixed fullscreen layer with containment so
+                toggling the canvas during navigation never disturbs layout or blocks
+                clicks when idle:
               </p>
 
               <div className={styles.codeContainer}>
@@ -2259,18 +2353,17 @@ const hoverOffset = falloff.mul(0.2).mul(uHover).mul(faceDir);`}</code>
                   <span className={styles.codeLang}>SCSS</span>
                 </div>
                 <pre className={styles.codePre}>
-                  <code>{QOREEB_OVERLAY_SCSS}</code>
+                  <code>{MESH_OVERLAY_SCSS}</code>
                 </pre>
               </div>
 
               <p>
-                On the React side, <code>PageTransitionProvider</code> exposes a small
-                context API: <code>preloadVideo</code>, <code>startTransition</code>,{" "}
-                <code>registerSource</code>, <code>startReverseTransition</code>,{" "}
-                <code>hasPendingReturn</code>, and <code>registerTarget</code>. The
-                gallery triggers forward flights, the case study registers both its
-                landing target and reverse source, and the header calls{" "}
-                <code>startReverseTransition(&quot;/&quot;)</code> when navigating back.
+                The provider exposes a small context API: <code>preloadVideo</code>,{" "}
+                <code>startTransition</code>, <code>registerSource</code>,{" "}
+                <code>startReverseTransition</code>, <code>hasPendingReturn</code>, and{" "}
+                <code>registerTarget</code>. The gallery kicks off forward flights,
+                each case study registers both its arrival target and reverse source,
+                and the header triggers the reverse unwind when returning home.
               </p>
             </section>
 
@@ -2296,7 +2389,7 @@ const hoverOffset = falloff.mul(0.2).mul(uHover).mul(faceDir);`}</code>
                   <span className={styles.codeLang}>TS</span>
                 </div>
                 <pre className={styles.codePre}>
-                  <code>{QOREEB_STAGE_CODE}</code>
+                  <code>{MESH_STAGE_CODE}</code>
                 </pre>
               </div>
 
@@ -2335,7 +2428,7 @@ const hoverOffset = falloff.mul(0.2).mul(uHover).mul(faceDir);`}</code>
                   <span className={styles.codeLang}>GLSL</span>
                 </div>
                 <pre className={styles.codePre}>
-                  <code>{QOREEB_VERTEX_SHADER}</code>
+                  <code>{MESH_VERTEX_SHADER}</code>
                 </pre>
               </div>
 
@@ -2351,13 +2444,10 @@ const hoverOffset = falloff.mul(0.2).mul(uHover).mul(faceDir);`}</code>
                   cases near zero while keeping velocity and acceleration smooth.
                 </li>
                 <li>
-                  <strong>Exact reverse unwinding:</strong> Forward flights spin along{" "}
+                  <strong>Side-aware spin direction:</strong> Forward flights spin along{" "}
                   <code>uDirection</code> (<code>-1</code> for cards right of center,{" "}
                   <code>1</code> for cards left of center) with the top edge leading
-                  (<code>0.5 - position.y</code>, <code>turnBias = 0.45</code>). Reverse
-                  flights invert <code>spinDir</code>, lead from the bottom edge
-                  (<code>0.5 + position.y</code>, <code>turnBias = 0.25</code>), and
-                  retrace the exact same helical path back to the card.
+                  (<code>0.5 - position.y</code>, <code>turnBias = 0.45</code>).
                 </li>
                 <li>
                   <strong>Symmetric spatial arc:</strong>{" "}
@@ -2390,7 +2480,7 @@ const hoverOffset = falloff.mul(0.2).mul(uHover).mul(faceDir);`}</code>
                   <span className={styles.codeLang}>GLSL</span>
                 </div>
                 <pre className={styles.codePre}>
-                  <code>{QOREEB_FRAGMENT_SHADER}</code>
+                  <code>{MESH_FRAGMENT_SHADER}</code>
                 </pre>
               </div>
 
@@ -2446,7 +2536,7 @@ const hoverOffset = falloff.mul(0.2).mul(uHover).mul(faceDir);`}</code>
                   <span className={styles.codeLang}>TS</span>
                 </div>
                 <pre className={styles.codePre}>
-                  <code>{QOREEB_TICKER_CODE}</code>
+                  <code>{MESH_TICKER_CODE}</code>
                 </pre>
               </div>
 
@@ -2456,7 +2546,7 @@ const hoverOffset = falloff.mul(0.2).mul(uHover).mul(faceDir);`}</code>
               <ol>
                 <li>
                   <strong>Exit beat (<code>0 → 0.30s</code>):</strong> The clicked
-                  gallery&apos;s text lines slide out via GSAP <code>SplitText</code>{" "}
+                  page&apos;s text lines slide out via GSAP <code>SplitText</code>{" "}
                   while the mesh begins twisting in place. At <code>EXIT_DURATION</code>{" "}
                   (<code>0.3s</code>), <code>router.push(href)</code> fires.
                 </li>
@@ -2477,14 +2567,14 @@ const hoverOffset = falloff.mul(0.2).mul(uHover).mul(faceDir);`}</code>
                 </li>
                 <li>
                   <strong>Early text reveal:</strong> At <code>62%</code> flight
-                  progress, <code>onTextReveal()</code> triggers the incoming case
-                  study&apos;s pre-split lines so copy arrives alongside the settling card.
+                  progress, <code>onTextReveal()</code> triggers the incoming
+                  page&apos;s pre-split lines so copy arrives alongside the settling card.
                 </li>
               </ol>
             </section>
 
             <section id="handoff">
-              <h2>Texture Capture, Video Handoff &amp; Reverse Return</h2>
+              <h2>Texture Capture &amp; Forward Video Handoff</h2>
               <p>
                 Instead of handing a raw high-resolution DOM image straight to WebGL,{" "}
                 <code>captureToTexture()</code> rasterizes the current image or video
@@ -2500,7 +2590,7 @@ const hoverOffset = falloff.mul(0.2).mul(uHover).mul(faceDir);`}</code>
                   <span className={styles.codeLang}>TS</span>
                 </div>
                 <pre className={styles.codePre}>
-                  <code>{QOREEB_CAPTURE_CODE}</code>
+                  <code>{MESH_CAPTURE_CODE}</code>
                 </pre>
               </div>
 
@@ -2519,19 +2609,133 @@ const hoverOffset = falloff.mul(0.2).mul(uHover).mul(faceDir);`}</code>
                   <span className={styles.codeLang}>TS</span>
                 </div>
                 <pre className={styles.codePre}>
-                  <code>{QOREEB_HANDOFF_CODE}</code>
+                  <code>{MESH_HANDOFF_CODE}</code>
+                </pre>
+              </div>
+            </section>
+
+            <section id="reverse-transition">
+              <h2>Reverse Transition: Unwinding Back to the Gallery</h2>
+              <p>
+                A forward flip only feels half-finished if clicking back does a hard
+                cut. To make the return trip feel like rewinding the exact same sheet of
+                film, I built a mirrored reverse flow across the shader, provider, header,
+                and landing gallery:
+              </p>
+
+              <h3>1. Persisting the Forward Spin Direction</h3>
+              <p>
+                Cards to the right of the viewport center spin one way (<code>-1</code>)
+                and cards to the left spin the other (<code>1</code>). On every forward
+                flight, I save that value in both a ref and <code>sessionStorage</code>{" "}
+                so the return trip still knows which way to unwind—even after a page
+                refresh:
+              </p>
+
+              <div className={styles.codeContainer}>
+                <div className={styles.codeHeader}>
+                  <span className={styles.codeTitle}>src/components/PageTransition/index.tsx · Spin Persistence</span>
+                  <span className={styles.codeLang}>TS</span>
+                </div>
+                <pre className={styles.codePre}>
+                  <code>{MESH_REVERSE_DIR_CODE}</code>
+                </pre>
+              </div>
+
+              <h3>2. Intercepting Header Links &amp; Browser Back</h3>
+              <p>
+                Going back can happen from two places: clicking the logo /{" "}
+                <code>Works</code> link in the header, or pressing the browser Back
+                button. Header clicks run the exit animation first and call{" "}
+                <code>router.push(&quot;/&quot;)</code> after <code>0.3s</code>, while{" "}
+                <code>popstate</code> passes <code>skipExit = true</code> because the
+                browser has already switched the route:
+              </p>
+
+              <div className={styles.codeContainer}>
+                <div className={styles.codeHeader}>
+                  <span className={styles.codeTitle}>Header &amp; popstate · Reverse Triggers</span>
+                  <span className={styles.codeLang}>TSX</span>
+                </div>
+                <pre className={styles.codePre}>
+                  <code>{MESH_REVERSE_TRIGGER_CODE}</code>
+                </pre>
+              </div>
+
+              <h3>3. Capturing the Live Video Frame &amp; Async Backface Upgrade</h3>
+              <p>
+                Inside <code>startReverseTransition()</code>, the front and back faces
+                swap roles. The <strong>front face</strong> captures the current playing
+                frame straight from the case study&apos;s <code>&lt;video&gt;</code>{" "}
+                element (so the mesh leaves from the exact frame on screen), and the{" "}
+                <strong>back face</strong> captures the gallery cover image. If the cover
+                image is still decoding when the click happens, the video frame stands in
+                temporarily and swaps to the cover image mid-flight the instant{" "}
+                <code>load</code> fires:
+              </p>
+
+              <div className={styles.codeContainer}>
+                <div className={styles.codeHeader}>
+                  <span className={styles.codeTitle}>src/components/PageTransition/index.tsx · Reverse Capture</span>
+                  <span className={styles.codeLang}>TS</span>
+                </div>
+                <pre className={styles.codePre}>
+                  <code>{MESH_REVERSE_START_CODE}</code>
+                </pre>
+              </div>
+
+              <h3>4. Retracing the Exact Helix in GLSL</h3>
+              <p>
+                Flipping <code>uReverse</code> to <code>1</code> only changes three lines
+                in the vertex shader:
+              </p>
+              <ul>
+                <li>
+                  <strong>Inverted spin:</strong>{" "}
+                  <code>spinDir = isReverse ? -uDirection : uDirection</code> rotates
+                  back toward the gallery along the mirror arc.
+                </li>
+                <li>
+                  <strong>Bottom edge leads:</strong>{" "}
+                  <code>rowNorm = isReverse ? (0.5 + position.y) : (0.5 - position.y)</code>{" "}
+                  reverses the row lag order so the edge that trailed going forward is
+                  the edge that peels back first in reverse.
+                </li>
+                <li>
+                  <strong>Calmer unwinding bias:</strong> <code>turnBias</code> drops
+                  from <code>0.45</code> to <code>0.25</code>, letting the sheet unfold
+                  cleanly as it drops back into the gallery row while the exact same{" "}
+                  <code>sin²(π · travel)</code> spatial arc retraces its Y/Z lift.
+                </li>
+              </ul>
+
+              <h3>5. Catching the Card on the Gallery Route</h3>
+              <p>
+                Normally the landing page plays a loader and a staggered intro flip. When{" "}
+                <code>hasPendingReturn()</code> returns a project ID, the gallery skips
+                both, immediately rebuilds the infinite horizontal loop, hides the
+                matching non-cloned card image with <code>data-flight-source</code>, and
+                hands it to <code>registerTarget()</code>:
+              </p>
+
+              <div className={styles.codeContainer}>
+                <div className={styles.codeHeader}>
+                  <span className={styles.codeTitle}>src/components/Landing/index.tsx · Return Catch</span>
+                  <span className={styles.codeLang}>TSX</span>
+                </div>
+                <pre className={styles.codePre}>
+                  <code>{MESH_REVERSE_LANDING_CODE}</code>
                 </pre>
               </div>
 
               <p>
-                Going back works in mirror image. <code>registerSource()</code> points at
-                the case study&apos;s live <code>&lt;video&gt;</code> (front face) and
-                cover image (back face, upgraded asynchronously on load if it hasn&apos;t
-                finished decoding yet). The saved forward spin direction is pulled from{" "}
-                <code>sessionStorage</code> under{" "}
-                <code>page-transition:dir:&lt;targetId&gt;</code> so even after a page
-                refresh or browser Back (<code>popstate</code>), the card still unwinds
-                the right way.
+                If the user resized the window while reading the case study and that card
+                ended up on the opposite side of the screen, <code>registerTarget()</code>{" "}
+                updates the stored <code>forwardDir</code> from the new{" "}
+                <code>endVec.x</code> so the next click spins cleanly inward again. At{" "}
+                <code>62%</code> progress, the gallery intro copy and card titles slide
+                back in; on arrival, the hidden image is revealed and the overlay fades
+                out over <code>0.08s</code>.
               </p>
             </section>
 
@@ -2574,10 +2778,10 @@ const hoverOffset = falloff.mul(0.2).mul(uHover).mul(faceDir);`}</code>
                 <div className={styles.featureCard}>
                   <span className={styles.featureCardTitle}>Why Raw GLSL Here</span>
                   <p className={styles.featureCardDesc}>
-                    Unlike my WebGPU/TSL card-folding experiment, Qoreeb only needs one
-                    persistent plane and two compact shaders (~100 lines total), so vanilla
-                    Three.js <code>ShaderMaterial</code> keeps bundle size small and
-                    browser compatibility broad.
+                    Unlike my WebGPU/TSL card-folding experiment, this transition only
+                    needs one persistent plane and two compact shaders (~100 lines total),
+                    so vanilla Three.js <code>ShaderMaterial</code> keeps bundle size
+                    small and browser compatibility broad.
                   </p>
                 </div>
               </div>
